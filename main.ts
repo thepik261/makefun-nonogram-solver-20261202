@@ -18,10 +18,14 @@ const EMPTY = 2;
 // must finish well inside the 60 s wall on 1 CPU; this cap keeps the worst
 // case bounded even if the scored set is harder than practice.
 let work = 0;
-const WORK_LIMIT = 300000;
+const WORK_LIMIT = 800000;
 // Per-puzzle cap: one hard puzzle must not starve the rest of the set.
 // Puzzles are solved smallest-first, so the easy ones bank first.
-const PER_PUZZLE_LIMIT = 60000;
+const PER_PUZZLE_LIMIT = 180000;
+// Probing gets at most this much work per puzzle: enough to collapse the
+// puzzles where it bites (i005 needs ~77k), without letting it burn the
+// whole per-puzzle budget on the big loose ones.
+const PROBE_LIMIT = 100000;
 let puzzleWorkStart = 0;
 
 // Scratch buffers reused by the line DP routines, so a search that evaluates
@@ -35,6 +39,8 @@ const scratchG = new Uint8Array(SCRATCH_CELLS);
 const scratchP = new Uint8Array(SCRATCH_CELLS);
 const scratchC = new Float64Array(SCRATCH_CELLS);
 const scratchBad = new Int32Array(129);
+const scratchCanE = new Uint8Array(129);
+const scratchDiff = new Int32Array(130);
 
 interface Puzzle {
   id: string;
@@ -298,54 +304,52 @@ function solveLine(clues: number[], known: Uint8Array): LineResult {
     }
   }
 
+  // Cover counts via a difference array over the placeable blocks: O(k*n)
+  // instead of rescanning every block for every cell.
+  const diff = scratchDiff;
+  diff.fill(0, 0, n + 1);
+  for (let b = 0; b < k; b++) {
+    const L = clues[b];
+    const base = b * (n + 1);
+    for (let s = 0; s + L <= n; s++) {
+      if (placeable[base + s]) { diff[s]++; diff[s + L]--; }
+    }
+  }
+  // Possibly-empty per cell, computed once (O(n*k) total).
+  const canE = scratchCanE;
+  for (let i = 0; i < n; i++) canE[i] = possEmpty(i) ? 1 : 0;
   const forced: number[] = [];
   const forcedValue: number[] = [];
+  let cover = 0;
   for (let i = 0; i < n; i++) {
-    if (known[i] !== UNKNOWN) continue;
-    // Possibly empty: prefix holds b blocks before i, cell i empty, suffix
-    // holds the rest.
-    const pE = possEmpty(i);
-    // Possibly filled: some block covers i in a consistent placement.
-    let possFilled = false;
-    for (let b = 0; b < k && !possFilled; b++) {
-      const L = clues[b];
-      const sMin = Math.max(0, i - L + 1);
-      const sMax = Math.min(i, n - L);
-      for (let s = sMin; s <= sMax; s++) {
-        if (placeable[b * (n + 1) + s]) { possFilled = true; break; }
-      }
-    }
-    if (!pE && !possFilled) return { ok: false, forced: [], forcedValue: [] };
-    if (possFilled && !pE) { forced.push(i); forcedValue.push(FILLED); }
-    else if (pE && !possFilled) { forced.push(i); forcedValue.push(EMPTY); }
-  }
-  // A known cell that no placement honours is a contradiction too.
-  for (let i = 0; i < n; i++) {
+    cover += diff[i];
+    const possFilled = cover > 0;
+    const pE = canE[i] === 1;
     if (known[i] === FILLED) {
-      let ok = false;
-      for (let b = 0; b < k && !ok; b++) {
-        const L = clues[b];
-        const sMin = Math.max(0, i - L + 1);
-        const sMax = Math.min(i, n - L);
-        for (let s = sMin; s <= sMax; s++) {
-          if (placeable[b * (n + 1) + s]) { ok = true; break; }
-        }
-      }
-      if (!ok) return { ok: false, forced: [], forcedValue: [] };
+      if (!possFilled) return { ok: false, forced: [], forcedValue: [] };
     } else if (known[i] === EMPTY) {
-      if (!possEmpty(i)) return { ok: false, forced: [], forcedValue: [] };
+      if (!pE) return { ok: false, forced: [], forcedValue: [] };
+    } else {
+      if (!pE && !possFilled) return { ok: false, forced: [], forcedValue: [] };
+      if (possFilled && !pE) { forced.push(i); forcedValue.push(FILLED); }
+      else if (pE && !possFilled) { forced.push(i); forcedValue.push(EMPTY); }
     }
   }
   return { ok: true, forced, forcedValue };
 }
 
 // Propagate line solving to a fixpoint with a worklist: only lines touching a
-// newly forced cell are re-solved. Returns false on contradiction.
-function propagate(grid: Uint8Array, p: Puzzle): boolean {
+// newly forced cell are re-solved. Returns false on contradiction. With a
+// seed cell (seedRow, seedCol), only that row and column start dirty: a
+// trial that sets one cell propagates from there, which is what probing
+// needs to stay cheap.
+function propagate(grid: Uint8Array, p: Puzzle, seedRow = -1, seedCol = -1): boolean {
   const w = p.w;
   const h = p.h;
-  const rowDirty = new Uint8Array(h).fill(1);
-  const colDirty = new Uint8Array(w).fill(1);
+  const rowDirty = new Uint8Array(h);
+  const colDirty = new Uint8Array(w);
+  if (seedRow < 0) { rowDirty.fill(1); colDirty.fill(1); }
+  else { rowDirty[seedRow] = 1; colDirty[seedCol] = 1; }
   const line = new Uint8Array(Math.max(w, h));
   let guard = 0;
   for (;;) {
@@ -353,7 +357,9 @@ function propagate(grid: Uint8Array, p: Puzzle): boolean {
     for (let r = 0; r < h; r++) {
       if (!rowDirty[r]) continue;
       rowDirty[r] = 0;
-      for (let c = 0; c < w; c++) line[c] = grid[r * w + c];
+      let unknowns = 0;
+      for (let c = 0; c < w; c++) { line[c] = grid[r * w + c]; if (line[c] === UNKNOWN) unknowns++; }
+      if (unknowns === 0) continue;
       const res = solveLine(p.rows[r], line.subarray(0, w));
       if (!res.ok) return false;
       for (let t = 0; t < res.forced.length; t++) {
@@ -366,7 +372,9 @@ function propagate(grid: Uint8Array, p: Puzzle): boolean {
     for (let c = 0; c < w; c++) {
       if (!colDirty[c]) continue;
       colDirty[c] = 0;
-      for (let r = 0; r < h; r++) line[r] = grid[r * w + c];
+      let unknowns = 0;
+      for (let r = 0; r < h; r++) { line[r] = grid[r * w + c]; if (line[r] === UNKNOWN) unknowns++; }
+      if (unknowns === 0) continue;
       const res = solveLine(p.cols[c], line.subarray(0, h));
       if (!res.ok) return false;
       for (let t = 0; t < res.forced.length; t++) {
@@ -378,6 +386,69 @@ function propagate(grid: Uint8Array, p: Puzzle): boolean {
     }
     if (!changed) return true;
     if (++guard > 100000) return true;
+  }
+}
+
+// Probing: for each unknown cell, try it filled and empty with propagation
+// from that cell alone. A value that contradicts is ruled out; cells both
+// trials agree on are set. Runs in passes until a pass sets too few cells
+// to be worth another one, or the work budget (in line solves) runs out.
+// Returns false on contradiction. The grid must already be propagated.
+// A pass that sets almost nothing (like the big loose puzzles, where one
+// pass sets a single cell) stops early, so probing costs little there;
+// on puzzles where it bites (i005: one pass settles nearly everything) it
+// collapses the search.
+function probe(grid: Uint8Array, p: Puzzle, workBudget: number): boolean {
+  const w = p.w;
+  const total = grid.length;
+  for (;;) {
+    let unknownsBefore = 0;
+    for (let i = 0; i < total; i++) if (grid[i] === UNKNOWN) unknownsBefore++;
+    if (unknownsBefore === 0) return true;
+    let setThisPass = 0;
+    for (let cell = 0; cell < total; cell++) {
+      if (grid[cell] !== UNKNOWN) continue;
+      if (work >= workBudget) return true;
+      const r = (cell / w) | 0;
+      const c = cell % w;
+      const gF = grid.slice();
+      gF[cell] = FILLED;
+      const okF = propagate(gF, p, r, c);
+      if (!okF) {
+        grid[cell] = EMPTY;
+        if (!propagate(grid, p, r, c)) return false;
+        setThisPass++;
+        continue;
+      }
+      const gE = grid.slice();
+      gE[cell] = EMPTY;
+      const okE = propagate(gE, p, r, c);
+      if (!okE) {
+        grid[cell] = FILLED;
+        if (!propagate(grid, p, r, c)) return false;
+        setThisPass++;
+        continue;
+      }
+      // Both trials consistent: set the cells they agree on.
+      let agreed = false;
+      for (let i = 0; i < total; i++) {
+        if (grid[i] === UNKNOWN && gF[i] !== UNKNOWN && gF[i] === gE[i]) {
+          grid[i] = gF[i];
+          agreed = true;
+        }
+      }
+      if (agreed) {
+        if (!propagate(grid, p)) return false;
+        setThisPass++;
+      }
+      let anyU = false;
+      for (let i = 0; i < total; i++) if (grid[i] === UNKNOWN) { anyU = true; break; }
+      if (!anyU) return true;
+    }
+    // A pass that settles less than ~1% of the unknowns (and fewer than 8
+    // cells) is not worth repeating.
+    if (setThisPass < 8 && setThisPass * 100 < unknownsBefore) return true;
+    if (setThisPass === 0) return true;
   }
 }
 
@@ -525,6 +596,12 @@ function gridToText(grid: Uint8Array, p: Puzzle): string {
 function solvePuzzle(p: Puzzle): Uint8Array {
   const grid = new Uint8Array(p.w * p.h);
   puzzleWorkStart = work;
+  // Root probing first: on puzzles where single-cell trials bite it settles
+  // nearly everything before any branching; where they don't, one
+  // unproductive pass stops it early. Then the placement search finishes.
+  if (propagate(grid, p)) {
+    probe(grid, p, Math.min(puzzleWorkStart + PER_PUZZLE_LIMIT, puzzleWorkStart + PROBE_LIMIT));
+  }
   search(grid, p);
   return grid;
 }
